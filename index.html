@@ -63,7 +63,7 @@ details{margin-top:14px}
     <option value="m">CoolLEDM</option><option value="ux">CoolLEDU / CoolLEDUX</option></select></label></div>
   <div class="row"><label>Send speed <select id="chunk">
     <option value="20">Safe (20 bytes)</option><option value="100">Faster</option><option value="180">Fastest</option></select></label></div>
-  <div class="row"><label><input type="checkbox" id="all"> List every Bluetooth device when connecting</label></div>
+  <div class="row"><label><input type="checkbox" id="all" checked> List every Bluetooth device when connecting</label></div>
   <div id="log"></div>
 </details>
 
@@ -174,7 +174,8 @@ function program(px,rgb,type){
 }
 
 /* ---------- bluetooth ---------- */
-let device=null,chr=null,kind="x",busy=false,lastSent="",waiter=null;
+const SVC="0000fff0-0000-1000-8000-00805f9b34fb",CHR="0000fff1-0000-1000-8000-00805f9b34fb";
+let step="",device=null,chr=null,kind="x",busy=false,lastSent="",waiter=null;
 function log(m){const el=$("log");el.textContent=(new Date().toLocaleTimeString()+"  "+m+"\n"+el.textContent).slice(0,2000)}
 function status(m){$("status").textContent=m;log(m)}
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -209,11 +210,16 @@ function detect(name){
 }
 async function setup(){
   status("Connecting to "+(device.name||"sign")+"…");
+  step="opening the connection";
   const server=await device.gatt.connect();
-  const service=await server.getPrimaryService(0xfff0);
-  chr=await service.getCharacteristic(0xfff1);
+  step="finding the LED service (is this the right device?)";
+  const service=await server.getPrimaryService(SVC);
+  step="finding the LED channel";
+  const found=await service.getCharacteristic(CHR);
+  chr=found;
   try{await chr.startNotifications();chr.addEventListener("characteristicvaluechanged",onNotify)}catch(e){log("No replies from sign: "+e.message)}
   kind=detect(device.name||"");
+  step="sending the first commands";
   busy=true;
   try{
     if(kind==="ux")await send(frame([13,85,85,85,85,85,85,85,0]),13,1500);
@@ -231,12 +237,17 @@ $("connect").onclick=async()=>{
   if(!navigator.bluetooth)return status("This browser can't use Bluetooth. On iPhone, open this page in Bluefy. On Android or a computer, use Chrome.");
   if(device&&device.gatt.connected){device.gatt.disconnect();return}
   try{
+    step="choosing the device";
     device=await navigator.bluetooth.requestDevice($("all").checked
-      ?{acceptAllDevices:true,optionalServices:[0xfff0]}
-      :{filters:[{namePrefix:"CoolLED"},{namePrefix:"iLed"}],optionalServices:[0xfff0]});
+      ?{acceptAllDevices:true,optionalServices:[SVC]}
+      :{filters:[{namePrefix:"CoolLED"},{namePrefix:"iLed"}],optionalServices:[SVC]});
     device.addEventListener("gattserverdisconnected",()=>{chr=null;$("connect").textContent="Connect sign";status("Sign disconnected.")});
     await setup();
-  }catch(e){status("Couldn't connect: "+e.message)}
+  }catch(e){
+    chr=null;
+    status("Couldn't connect while "+step+": "+((e&&e.message)||String(e)));
+    if(device&&device.gatt&&device.gatt.connected)device.gatt.disconnect();
+  }
 };
 async function push(text){
   if(!chr||busy)return;
@@ -269,7 +280,11 @@ $("bright").onchange=async()=>{
   try{await send(frame([kind==="x"?8:4,+$("bright").value]))}catch(e){log(e.message)}
   busy=false;
 };
-$("type").onchange=()=>{if(device)kind=detect(device.name||"");lastSent=""};
+$("type").onchange=async()=>{
+  if(!chr)return;
+  while(busy)await sleep(30);
+  try{await setup()}catch(e){status("Couldn't switch type: "+((e&&e.message)||String(e)))}
+};
 
 /* ---------- clock and timers ---------- */
 let mode="clock",running=false,startedAt=0,banked=0;
