@@ -49,6 +49,7 @@ details{margin-top:14px}
 <div class="row" id="timerBtns" hidden>
   <button id="start">Start</button><button id="reset">Reset</button>
 </div>
+<div class="row" id="loadRow" hidden><button id="load">Load into sign (60 sec max, plays without phone)</button></div>
 
 <div class="row"><label>Color <select id="color">
   <option value="0,1,1">Cyan</option><option value="1,0,0">Red</option><option value="0,1,0">Green</option>
@@ -62,7 +63,7 @@ details{margin-top:14px}
     <option value="auto">Auto (from name)</option><option value="x">CoolLEDX (classic)</option>
     <option value="m">CoolLEDM</option><option value="ux">CoolLEDU / CoolLEDUX</option></select></label></div>
   <div class="row"><label>Send speed <select id="chunk">
-    <option value="20">Safe (20 bytes)</option><option value="100">Faster</option><option value="180">Fastest</option></select></label></div>
+    <option value="20">Safe (20 bytes)</option><option value="100">Faster</option><option value="180" selected>Fastest</option></select></label></div>
   <div class="row"><label><input type="checkbox" id="all" checked> List every Bluetooth device when connecting</label></div>
   <div id="log"></div>
 </details>
@@ -135,6 +136,21 @@ function classicImage(px,rgb){
   }
   return packets;
 }
+function chunked(cmd,data){
+  const packets=[];
+  for(let i=0,n=0;i<data.length;i+=128,n++){
+    const part=data.slice(i,i+128);
+    const body=[0,...u16(data.length),...u16(n),part.length,...part];
+    packets.push(frame([cmd,...body,xor(body)]));
+  }
+  return packets;
+}
+/* whole animation: every frame's red, then every green, then every blue */
+function classicAnimation(frames,rgb,ms){
+  const all=frames.map(px=>planar(px,rgb)),bits=[];
+  for(let c=0;c<3;c++)for(const f of all)bits.push(...f.slice(c*128,(c+1)*128));
+  return chunked(4,[...new Array(24).fill(0),frames.length,...u16(ms),...bits]);
+}
 function crc32(data){
   let c=0xFFFFFFFF;
   for(const b of data){c=(c^(b<<24))>>>0;for(let i=0;i<8;i++)c=(c&0x80000000?((c<<1)^0x04C11DB7):(c<<1))>>>0}
@@ -190,7 +206,14 @@ function onNotify(e){
   if(waiter&&u[2]===waiter.cmd)waiter.done(u.slice(2));
 }
 async function write(bytes){
-  const n=+$("chunk").value;
+  try{await writeParts(bytes,+$("chunk").value)}
+  catch(e){
+    if($("chunk").value==="20")throw e;
+    log("Fast sending failed, switching to Safe");$("chunk").value="20";
+    await writeParts(bytes,20);
+  }
+}
+async function writeParts(bytes,n){
   for(let i=0;i<bytes.length;i+=n){
     const part=bytes.slice(i,i+n);
     if(chr.properties.writeWithoutResponse&&chr.writeValueWithoutResponse){await chr.writeValueWithoutResponse(part);await sleep(8)}
@@ -250,7 +273,7 @@ $("connect").onclick=async()=>{
   }
 };
 async function push(text){
-  if(!chr||busy)return;
+  if(!chr||busy||held)return;
   const key=text+$("color").value;
   if(key===lastSent)return;
   busy=true;
@@ -287,7 +310,7 @@ $("type").onchange=async()=>{
 };
 
 /* ---------- clock and timers ---------- */
-let mode="clock",running=false,startedAt=0,banked=0;
+let held=false,mode="clock",running=false,startedAt=0,banked=0;
 const pad=n=>String(n).padStart(2,"0");
 const elapsed=()=>banked+(running?Date.now()-startedAt:0);
 const total=()=>1000*(3600*(+$("th").value||0)+60*(+$("tm").value||0)+(+$("ts").value||0));
@@ -322,18 +345,39 @@ function tick(){
   }
   push(text);
 }
-function reset(){running=false;banked=0;$("start").textContent="Start";lastSent=""}
+function reset(){held=false;running=false;banked=0;$("start").textContent="Start";lastSent=""}
 document.querySelectorAll("#tabs button").forEach(b=>b.onclick=()=>{
   mode=b.dataset.mode;reset();
   document.querySelectorAll("#tabs button").forEach(o=>o.classList.toggle("on",o===b));
-  $("clockOpts").hidden=mode!=="clock";$("downOpts").hidden=mode!=="down";$("timerBtns").hidden=mode!=="down"&&mode!=="up";$("dateOpts").hidden=mode!=="date";
+  $("clockOpts").hidden=mode!=="clock";$("downOpts").hidden=mode!=="down";$("timerBtns").hidden=mode!=="down"&&mode!=="up";$("dateOpts").hidden=mode!=="date";$("loadRow").hidden=mode!=="down"&&mode!=="up";
 });
 $("start").onclick=()=>{
+  held=false;
   if(running){banked=elapsed();running=false;$("start").textContent="Resume";return}
   if(mode==="down"){if(!total())return;if(elapsed()>=total())banked=0}
   startedAt=Date.now();running=true;$("start").textContent="Pause";
 };
 $("reset").onclick=reset;
+$("load").onclick=async()=>{
+  if(!chr)return status("Connect the sign first.");
+  if(kind!=="x")return status("This only works on CoolLEDX signs.");
+  const secs=total()/1000;
+  if(mode==="down"&&(secs<1||secs>60))return status("Set the countdown to between 1 and 60 seconds first.");
+  const n=mode==="down"?secs:59,frames=[];
+  for(let i=0;i<=n;i++)frames.push(render(hms(mode==="down"?n-i:i)));
+  reset();held=true;
+  while(busy)await sleep(30);
+  busy=true;
+  try{
+    const packets=classicAnimation(frames,$("color").value.split(",").map(Number),1000);
+    for(let i=0;i<packets.length;i++){
+      $("status").textContent="Loading into sign: "+Math.round(100*i/packets.length)+"%";
+      await send(packets[i],4,1000);
+    }
+    status("Loaded. The sign now plays it on a loop, even if you leave this app.");
+  }catch(e){held=false;status("Load failed: "+((e&&e.message)||String(e)))}
+  busy=false;
+};
 ["th","tm","ts"].forEach(i=>$(i).oninput=reset);
 try{$("target").value=localStorage.getItem("target")||""}catch(e){}
 if(!$("target").value)$("target").value=(new Date().getFullYear()+1)+"-01-01T00:00";
